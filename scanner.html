@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ماسح الحضور الذكي 📷</title>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #000; color: white; padding: 20px; text-align: center; display: flex; flex-direction: column; align-items: center; min-height: 100vh; margin: 0; }
+        
+        .header { margin-bottom: 20px; }
+        .header h2 { margin: 0; color: #2ecc71; text-transform: uppercase; letter-spacing: 1px; }
+        .header p { color: #7f8c8d; font-size: 12px; margin-top: 5px; }
+
+        /* منطقة الكاميرا */
+        #reader { width: 100%; max-width: 400px; border: 2px solid #333; border-radius: 15px; overflow: hidden; box-shadow: 0 0 20px rgba(46, 204, 113, 0.2); background: #111; }
+        
+        /* منطقة النتائج */
+        #result-card {
+            margin-top: 20px;
+            width: 100%; max-width: 400px;
+            padding: 20px;
+            border-radius: 15px;
+            background: #1e272e;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.3);
+            display: none; /* مخفي حتى يتم المسح */
+            transition: transform 0.3s;
+        }
+
+        .status-badge { display: inline-block; padding: 5px 15px; border-radius: 20px; font-weight: bold; margin-bottom: 10px; font-size: 14px; }
+        .success { background: rgba(46, 204, 113, 0.2); color: #2ecc71; border: 1px solid #2ecc71; }
+        .error { background: rgba(231, 76, 60, 0.2); color: #e74c3c; border: 1px solid #e74c3c; }
+
+        h1 { margin: 10px 0; font-size: 28px; }
+        .details { color: #bdc3c7; font-size: 16px; margin-bottom: 5px; }
+        .price-tag { font-size: 24px; color: #f1c40f; font-weight: bold; margin-top: 10px; display: block; }
+
+        /* زر إعادة التشغيل اليدوي */
+        #resumeBtn {
+            margin-top: 20px; padding: 10px 30px; background: #3498db; color: white; border: none; border-radius: 50px; font-size: 16px; cursor: pointer; display: none;
+        }
+
+        /* رسالة انتظار الكاميرا */
+        #perm-msg { margin-top: 50px; color: #aaa; font-size: 14px; }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <h2>📷 نظام الحضور السريع</h2>
+        <p>وجه الكاميرا نحو الكارنيه</p>
+    </div>
+
+    <div id="reader"></div>
+    <div id="perm-msg">يرجى السماح باستخدام الكاميرا...</div>
+
+    <div id="result-card">
+        <div id="statusBadge" class="status-badge success">✅ تم التسجيل</div>
+        <h1 id="stName">اسم الطالب</h1>
+        <div class="details" id="stGroup">المجموعة</div>
+        <span class="price-tag" id="stPrice">0 ج.م</span>
+        <p style="font-size: 12px; color: #777; margin-top: 10px;">جاري العودة للمسح خلال <span id="timer">3</span>...</p>
+    </div>
+
+    <button id="resumeBtn" onclick="resumeScanning()">🔄 مسح طالب آخر</button>
+
+    <audio id="beepSound" src="https://www.soundjay.com/button/beep-07.wav"></audio>
+    <audio id="errorSound" src="https://www.soundjay.com/button/button-10.wav"></audio>
+
+    <script>
+        // 🔗 روابط الويب هوك (نفس المستخدمة في الداشبورد)
+        const SEARCH_URL = "https://n8ncourse.online/webhook/9e3b77e3-4f72-4e43-96ca-9a8bbfc70435";
+        const PAY_URL    = "https://n8ncourse.online/webhook/35849c13-abde-4ffd-a0a9-a319e442e205";
+
+        let html5QrcodeScanner;
+        let isProcessing = false;
+
+        function onScanSuccess(decodedText, decodedResult) {
+            if (isProcessing) return; // منع التكرار أثناء المعالجة
+            isProcessing = true;
+
+            // إيقاف الكاميرا مؤقتاً
+            html5QrcodeScanner.pause();
+            processAttendance(decodedText);
+        }
+
+        async function processAttendance(studentId) {
+            const card = document.getElementById('result-card');
+            const badge = document.getElementById('statusBadge');
+            
+            // عرض حالة "جاري التحميل"
+            card.style.display = 'block';
+            card.style.opacity = '0.7';
+            badge.className = 'status-badge'; 
+            badge.innerText = '⏳ جاري البحث...';
+            badge.style.background = '#333'; badge.style.color = '#fff'; badge.style.border = '1px solid #555';
+            
+            document.getElementById('stName').innerText = `ID: ${studentId}`;
+            document.getElementById('stGroup').innerText = "";
+            document.getElementById('stPrice').innerText = "";
+
+            try {
+                // 1. البحث عن الطالب
+                const resSearch = await fetch(`${SEARCH_URL}?id=${studentId}`);
+                let data = await resSearch.json();
+                if (Array.isArray(data)) data = data.length > 0 ? data[0] : null;
+
+                // التعامل مع id أو student_id
+                const realId = data ? (data.id || data.student_id) : null;
+
+                if (!data || !realId) {
+                    throw new Error("الطالب غير موجود");
+                }
+
+                // 2. حساب المبلغ
+                let baseCost = (data.subscription_type === 'monthly') ? 0 : (data.custom_rate || 80);
+                let wallet = data.wallet_balance || 0;
+                let requiredAmount = Math.max(0, baseCost - wallet);
+
+                // 3. تسجيل الحضور (الدفع)
+                const resPay = await fetch(PAY_URL, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ id: realId, amount: requiredAmount })
+                });
+
+                if (resPay.ok) {
+                    // ✅ نجاح
+                    playSound('beepSound');
+                    badge.className = 'status-badge success';
+                    badge.innerText = '✅ تم الحضور';
+                    document.getElementById('stName').innerText = data.name;
+                    document.getElementById('stGroup').innerText = data.group_name || "عام";
+                    
+                    if(requiredAmount > 0) {
+                        document.getElementById('stPrice').innerText = `تم خصم: ${requiredAmount} ج.م`;
+                        document.getElementById('stPrice').style.color = '#f1c40f';
+                    } else {
+                        document.getElementById('stPrice').innerText = `مدفوع مسبقاً / اشتراك`;
+                        document.getElementById('stPrice').style.color = '#2ecc71';
+                    }
+
+                } else {
+                    throw new Error("فشل التسجيل");
+                }
+
+            } catch (error) {
+                // ❌ خطأ
+                playSound('errorSound');
+                badge.className = 'status-badge error';
+                badge.innerText = '❌ خطأ';
+                document.getElementById('stName').innerText = error.message || "لم يتم التعرف على الكود";
+                document.getElementById('stPrice').innerText = "";
+            } finally {
+                card.style.opacity = '1';
+                // عد تنازلي للعودة
+                let timeLeft = 3;
+                const timerSpan = document.getElementById('timer');
+                const interval = setInterval(() => {
+                    timeLeft--;
+                    timerSpan.innerText = timeLeft;
+                    if (timeLeft <= 0) {
+                        clearInterval(interval);
+                        card.style.display = 'none';
+                        isProcessing = false;
+                        html5QrcodeScanner.resume(); // إعادة تشغيل الكاميرا
+                    }
+                }, 1000);
+            }
+        }
+
+        function playSound(id) {
+            const audio = document.getElementById(id);
+            audio.currentTime = 0;
+            audio.play().catch(e => console.log("Audio play failed interaction required"));
+        }
+
+        function resumeScanning() {
+            document.getElementById('result-card').style.display = 'none';
+            isProcessing = false;
+            html5QrcodeScanner.resume();
+        }
+
+        // إعداد الكاميرا عند التحميل
+        window.onload = function() {
+            document.getElementById('perm-msg').style.display = 'none';
+            
+            html5QrcodeScanner = new Html5Qrcode("reader");
+            const config = { fps: 10, qrbox: { width: 250, height: 250 } };
+            
+            // تشغيل الكاميرا الخلفية افتراضياً
+            html5QrcodeScanner.start({ facingMode: "environment" }, config, onScanSuccess)
+            .catch(err => {
+                document.getElementById('perm-msg').style.display = 'block';
+                document.getElementById('perm-msg').innerText = "❌ تعذر فتح الكاميرا: " + err;
+            });
+        };
+    </script>
+</body>
+</html>
